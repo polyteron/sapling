@@ -1,0 +1,7 @@
+sapling
+*.o
+db/schema.h
+db/schema.h.tmp
+*.db
+*.db-wal
+*.db-shm
