@@ -15,6 +15,7 @@
 -- compile_db		(path of compile_commands.json)
 -- collector_version
 -- created		(date)
+-- root			(resolved root directory: files under it are native, -r, default the build dir)
 
 ----------------------------------------
 DROP TABLE IF EXISTS "meta";
@@ -49,7 +50,9 @@ CREATE TABLE "files" (
         e_origin_id	INTEGER REFERENCES e_file_origin(id),
         -- resolved path
         name            TEXT NOT NULL UNIQUE,
-        hash            BLOB
+        -- the content hash last seen, and a count of the times it changed
+        hash            BLOB,
+	version		INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 -----
 INSERT INTO "files" (id, e_origin_id, name) VALUES
@@ -68,21 +71,22 @@ CREATE TABLE "translation_units" (
 ) STRICT;
 
 -- Every file a TU reads, the TU's own file included
--- hash is the file's hash when the TU was collected: the TU is stale when a file's current hash differs
+-- version is the file's version when the TU was collected: the TU is stale when the file has changed since
 ----------------------------------------
 DROP TABLE IF EXISTS "tu_files";
 ----------------------------------------
 CREATE TABLE "tu_files" (
 	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
 	file_id		INTEGER NOT NULL REFERENCES files(id),
-	hash		BLOB,
+	version		INTEGER NOT NULL,
 	PRIMARY KEY (tu_id, file_id)
 ) WITHOUT ROWID, STRICT;
 
 
 -- PREPROCESSOR ----------------------------------------------------
 
--- Ranges the preprocessor skipped in a TU (clang_getSkippedRanges), per file
+-- Ranges the preprocessor skipped in a TU (clang_getSkippedRanges), per file; kept only for the files a TU
+-- stored definitions from, so a header's ranges are stored by the TU that collected its definitions
 ----------------------------------------
 DROP TABLE IF EXISTS "skipped_ranges";
 ----------------------------------------
@@ -148,9 +152,9 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
 ----------------------------------------
 DROP TABLE IF EXISTS "trees";
 ----------------------------------------
+-- A node's TU is its function's (functions.tu_id)
 CREATE TABLE "trees" (
         id              INTEGER PRIMARY KEY, -- also 'bound_left'
-	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
         e_node_kind     INTEGER NOT NULL REFERENCES e_tree_kind(id),
         op_a		INTEGER,
         op_b		INTEGER,
@@ -169,16 +173,46 @@ CREATE TABLE "trees" (
 	flags		INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
-CREATE INDEX "trees_tu" ON "trees" (tu_id);
 
+-- SYMBOLS ---------------------------------------------------------
+
+----------------------------------------
+DROP TABLE IF EXISTS "e_symbol_kind";
+----------------------------------------
+CREATE TABLE "e_symbol_kind" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL
+) STRICT;
+----------
+INSERT INTO "e_symbol_kind" (id, label) VALUES
+	(0,'function'),
+	(1,'variable'),
+	(2,'parameter'),
+	(3,'field'),
+	(4,'other');
+
+-- Every USR named once: defined functions and every callee, including those no TU defines and the
+-- variables, parameters and fields calls through a pointer go through
+----------------------------------------
+DROP TABLE IF EXISTS "symbols";
+----------------------------------------
+CREATE TABLE "symbols" (
+	id		INTEGER PRIMARY KEY,
+	e_symbol_kind	INTEGER NOT NULL REFERENCES e_symbol_kind(id),
+	usr		TEXT NOT NULL UNIQUE,
+	name		TEXT NOT NULL
+) STRICT;
+
+-- One row per definition: a function defined in a header (static inline) is stored once, by the first TU
+-- that defines it; tu_functions records every TU that defines it
 ----------------------------------------
 DROP TABLE IF EXISTS "functions";
 ----------------------------------------
 CREATE TABLE "functions" (
         id              INTEGER PRIMARY KEY,
+	-- the TU the definition was collected from: its preprocessing (skipped ranges) is the one the tree shows
 	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
-        name            TEXT NOT NULL,
-	usr		TEXT NOT NULL,
+	symbol_id	INTEGER NOT NULL REFERENCES symbols(id),
 
 	-- body, the root node of the function's tree
 	tree_id		INTEGER NOT NULL REFERENCES trees(id),
@@ -192,10 +226,22 @@ CREATE TABLE "functions" (
 	end_line	INTEGER NOT NULL,
 	end_col		INTEGER NOT NULL,
 
-	-- static inline functions in headers appear once per TU
-	UNIQUE(tu_id, usr)
+	-- a USR names one definition per defining file; functions defined apart under one USR (each program's
+	-- main) stay separate
+	UNIQUE(symbol_id, file_id)
 ) STRICT;
 CREATE INDEX "functions_extent" ON "functions" (file_id, begin_line);
+
+-- Every function each TU defines, its own and the headers' it includes
+----------------------------------------
+DROP TABLE IF EXISTS "tu_functions";
+----------------------------------------
+CREATE TABLE "tu_functions" (
+	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
+	function_id	INTEGER NOT NULL REFERENCES functions(id),
+	PRIMARY KEY (tu_id, function_id)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX "tu_functions_function" ON "tu_functions" (function_id);
 
 
 -- CONTROL FLOW GRAPHS ---------------------------------------------
@@ -230,25 +276,18 @@ CREATE TABLE "basic_blocks" (
 	branch_depth		INTEGER NOT NULL,
 	loop_depth		INTEGER NOT NULL DEFAULT 0,
 
-	-- statements in the block, first and last node ids; NULL for f_entry/f_exit
+	-- the block's source runs from its first node's start to its last node's end; both NULL for f_entry and
+	-- f_exit; a case or default block starts at its case node; a loop head with no condition (for(;;)) has the
+	-- loop node as its first node and no last one (its source is that node's first line)
 	first_node_id		INTEGER REFERENCES trees(id),
-	last_node_id		INTEGER REFERENCES trees(id),
-
-	-- extent, NULL for f_entry/f_exit
-	file_id			INTEGER REFERENCES files(id),
-	begin_line		INTEGER,
-	begin_col		INTEGER,
-	end_line		INTEGER,
-	end_col			INTEGER
+	last_node_id		INTEGER REFERENCES trees(id)
 ) STRICT;
-CREATE INDEX "basic_blocks_extent" ON "basic_blocks" (file_id, begin_line);
 CREATE INDEX "basic_blocks_function" ON "basic_blocks" (function_id);
 
 ----------------------------------------
 DROP TABLE IF EXISTS "cfg_edges";
 ----------------------------------------
 CREATE TABLE "cfg_edges" (
-	id		INTEGER PRIMARY KEY,
 	function_id	INTEGER NOT NULL REFERENCES functions(id),
 
 	-- bits:
@@ -266,22 +305,23 @@ CREATE TABLE "cfg_edges" (
 	flags		INTEGER NOT NULL DEFAULT 0,
 
 	origin_id	INTEGER NOT NULL REFERENCES basic_blocks(id),
-	dest_id		INTEGER NOT NULL REFERENCES basic_blocks(id)
-) STRICT;
-CREATE INDEX "cfg_edges_origin" ON "cfg_edges" (origin_id);
+	dest_id		INTEGER NOT NULL REFERENCES basic_blocks(id),
+
+	PRIMARY KEY (origin_id, dest_id, flags)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX "cfg_edges_function" ON "cfg_edges" (function_id);
 CREATE INDEX "cfg_edges_dest" ON "cfg_edges" (dest_id);
 
--- Call sites; the callee is named by USR since it is usually in another TU
+-- Call edges, one per call site: the calling function and the symbol called; a direct call's callee is a
+-- function symbol, a call through a pointer's is the variable, parameter or field it goes through, and a
+-- computed call has none; the site is its tree node, whose extent is its location
 ----------------------------------------
 DROP TABLE IF EXISTS "calls";
 ----------------------------------------
 CREATE TABLE "calls" (
-	id		INTEGER PRIMARY KEY,
-	origin_id	INTEGER NOT NULL REFERENCES basic_blocks(id),
-	node_id		INTEGER NOT NULL REFERENCES trees(id),
-	caller_func_id	INTEGER NOT NULL REFERENCES functions(id),
-	-- NULL for calls through a pointer
-	callee_usr	TEXT,
-	callee_name	TEXT
-) STRICT;
-CREATE INDEX "calls_callee" ON "calls" (callee_usr);
+	node_id		INTEGER PRIMARY KEY REFERENCES trees(id),
+	caller_id	INTEGER NOT NULL REFERENCES functions(id),
+	callee_id	INTEGER REFERENCES symbols(id)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX "calls_caller" ON "calls" (caller_id);
+CREATE INDEX "calls_callee" ON "calls" (callee_id);

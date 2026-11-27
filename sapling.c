@@ -11,22 +11,36 @@
 
 // sapling: source structure of every TU in a compile database, for analysis viewing
 //
-// Usage: sapling [-d database] [-r root] [-a] [-f] <build dir> [source file ...]
-//	build dir	directory holding compile_commands.json
-//	source file	only these TUs, default every entry
+// Usage: sapling -b <build dir> [-d database] [-r root] [-t source file]... [-a] [-f]
+//	-b		directory holding compile_commands.json
 //	-d		database file, default ./sapling.db
 //	-r		project root: files under it are native, default the build dir
+//	-t		collect only this TU; repeat it for more, default every entry
 //	-a		collect functions from every file, not only native ones
 //	-f		recollect TUs that are up to date
+//	-h		this help
+//
+// A function defined in a header is stored once, by the first TU that defines it; the TUs after it only
+// record that they define it too
 
 ////////////////////
 static const char *cxerr_str[] = { "success", "failure", "crashed", "invalid arguments", "AST read error" };
 
 ////////////////////
-static void usage(const char *name) {
+// Usage and help, -h to stdout, mistakes to stderr
+static void usage(const char *name, FILE *out, int status) {
 
-	fprintf(stderr, "Usage: %s [-d database] [-r root] [-a] [-f] <build dir> [source file ...]\n", name);
-	exit(1);
+	fprintf(out,
+		"Usage: %s -b <build dir> [-d database] [-r root] [-t source file]... [-a] [-f]\n"
+		"  -b  directory holding compile_commands.json\n"
+		"  -d  database file, default ./sapling.db\n"
+		"  -r  project root: files under it are native, default the build dir\n"
+		"  -t  collect only this TU; repeat it for more, default every entry\n"
+		"  -a  collect functions from every file, not only native ones\n"
+		"  -f  recollect TUs that are up to date\n"
+		"  -h  this help\n",
+		name);
+	exit(status);
 }
 
 ////////////////////
@@ -145,6 +159,20 @@ static enum CXChildVisitResult tu_visitor(CXCursor cursor, CXCursor parent, CXCl
 			return CXChildVisit_Continue;
 	}
 
+	// a definition already stored (a header's, collected by an earlier TU) is only recorded as defined here;
+	// its file is the one its extent starts in, as collect_function stores it
+	struct extent	ext;
+	CXString	cxusr = clang_getCursorUSR(cursor);
+
+	get_extent(coll, clang_getCursorExtent(cursor), &ext);
+	long existing = sql_find_function(coll, clang_getCString(cxusr), ext.file_id);
+	clang_disposeString(cxusr);
+
+	if(existing != NONE) {
+		sql_add_tu_function(coll, existing);
+		return CXChildVisit_Continue;
+	}
+
 	collect_function(coll, cursor);
 
 	return CXChildVisit_Continue;
@@ -220,9 +248,10 @@ static int collect_tu(struct collector *coll, const char *dir, const char *sourc
 		status = -1;
 	}
 	else {
+		g_hash_table_remove_all(coll->collected_files);
 		collect_inclusions(coll);
-		collect_skipped_ranges(coll);
 		clang_visitChildren(clang_getTranslationUnitCursor(coll->tu), &tu_visitor, coll);
+		collect_skipped_ranges(coll);
 	}
 
 	sql_exec(coll->db, status ? "ROLLBACK;" : "COMMIT;");
@@ -239,22 +268,27 @@ int main(int argc,char **argv) {
 
 	const char	*db_file = "sapling.db";
 	const char	*root = NULL;
+	const char	*build_dir = NULL;
 	int		all_functions = 0, force = 0;
 	int		opt;
 
-	while((opt = getopt(argc, argv, "d:r:af")) != -1) {
+	// Source files named with -t, resolved
+	GHashTable *wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+	while((opt = getopt(argc, argv, "b:d:r:t:afh")) != -1) {
 		switch(opt) {
-			case 'd':	db_file = optarg;	break;
-			case 'r':	root = optarg;		break;
-			case 'a':	all_functions = 1;	break;
-			case 'f':	force = 1;		break;
-			default:	usage(argv[0]);
+			case 'b':	build_dir = optarg;					break;
+			case 'd':	db_file = optarg;					break;
+			case 'r':	root = optarg;						break;
+			case 't':	g_hash_table_add(wanted, resolve_path(".", optarg));	break;
+			case 'a':	all_functions = 1;					break;
+			case 'f':	force = 1;						break;
+			case 'h':	usage(argv[0], stdout, 0);				break;
+			default:	usage(argv[0], stderr, 1);
 		}
 	}
-	if(optind >= argc)
-		usage(argv[0]);
-
-	const char *build_dir = argv[optind++];
+	if(build_dir == NULL || optind < argc)
+		usage(argv[0], stderr, 1);
 
 	struct collector coll = {
 		.root		= resolve_path(".", root ? root : build_dir),
@@ -262,13 +296,10 @@ int main(int argc,char **argv) {
 		.force		= force,
 		.file_ids	= g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
 		.file_hashes	= g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) g_bytes_unref),
+		.symbol_ids	= g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+		.collected_files = g_hash_table_new(g_direct_hash, g_direct_equal),
 		.tu_id		= NONE
 	};
-
-	// Source files named on the command line, resolved
-	GHashTable *wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	for(int i = optind; i < argc; i++)
-		g_hash_table_add(wanted, resolve_path(".", argv[i]));
 
 	CXCompilationDatabase_Error	db_error;
 	CXCompilationDatabase		cdb = clang_CompilationDatabase_fromDirectory(build_dir, &db_error);
@@ -341,6 +372,8 @@ int main(int argc,char **argv) {
 	g_hash_table_destroy(wanted);
 	g_hash_table_destroy(coll.file_ids);
 	g_hash_table_destroy(coll.file_hashes);
+	g_hash_table_destroy(coll.symbol_ids);
+	g_hash_table_destroy(coll.collected_files);
 	g_free(coll.root);
 
 	return n_failed ? 1 : 0;

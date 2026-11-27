@@ -5,7 +5,8 @@
 #include "sapling.h"
 
 ////////////////////
-// Every file the TU reads goes into tu_files with its current hash; files.hash follows the newest hash
+// Every file the TU reads goes into tu_files with the file's version; a file whose hash changed since it was last
+// seen gets the new hash and a new version first
 static void inclusion_visitor(CXFile included, CXSourceLocation *stack, unsigned int depth, CXClientData data) {
 
 	struct collector	*coll = data;
@@ -18,16 +19,7 @@ static void inclusion_visitor(CXFile included, CXSourceLocation *stack, unsigned
 		GBytes *hash = file_current_hash(coll, file_id, path);
 		gsize hash_len = 0;
 		const void *hash_data = hash ? g_bytes_get_data(hash, &hash_len) : NULL;
-
-		sqlite3_bind_int64(sql->tu_file_insert, 1, coll->tu_id);
-		sqlite3_bind_int64(sql->tu_file_insert, 2, file_id);
-		if(hash_data)
-			sqlite3_bind_blob(sql->tu_file_insert, 3, hash_data, hash_len, SQLITE_TRANSIENT);
-		else
-			sqlite3_bind_null(sql->tu_file_insert, 3);
-		if(sqlite3_step(sql->tu_file_insert) != SQLITE_DONE)
-			fprintf(stderr, "inclusion_visitor() - cannot add '%s' to the TU: %s\n", path, sqlite3_errmsg(coll->db));
-		sqlite3_reset(sql->tu_file_insert);
+		long version = 0;
 
 		if(hash_data) {
 			sqlite3_bind_blob(sql->file_set_hash, 1, hash_data, hash_len, SQLITE_TRANSIENT);
@@ -35,6 +27,18 @@ static void inclusion_visitor(CXFile included, CXSourceLocation *stack, unsigned
 			sqlite3_step(sql->file_set_hash);
 			sqlite3_reset(sql->file_set_hash);
 		}
+
+		sqlite3_bind_int64(sql->file_version, 1, file_id);
+		if(sqlite3_step(sql->file_version) == SQLITE_ROW)
+			version = sqlite3_column_int64(sql->file_version, 0);
+		sqlite3_reset(sql->file_version);
+
+		sqlite3_bind_int64(sql->tu_file_insert, 1, coll->tu_id);
+		sqlite3_bind_int64(sql->tu_file_insert, 2, file_id);
+		sqlite3_bind_int64(sql->tu_file_insert, 3, version);
+		if(sqlite3_step(sql->tu_file_insert) != SQLITE_DONE)
+			fprintf(stderr, "inclusion_visitor() - cannot add '%s' to the TU: %s\n", path, sqlite3_errmsg(coll->db));
+		sqlite3_reset(sql->tu_file_insert);
 	}
 
 	g_free(path);
@@ -51,7 +55,8 @@ int collect_inclusions(struct collector *coll) {
 }
 
 ////////////////////
-// Ranges the preprocessor skipped, from #if/#ifdef branches that weren't taken, each one once
+// Ranges the preprocessor skipped, from #if/#ifdef branches that weren't taken, each one once, kept only for the
+// files the TU stored definitions from (run after its functions are collected)
 // A range runs from its opening directive (#if, #ifdef, #else ...) through the end of the directive that closes it
 // Needs the TU parsed with CXTranslationUnit_DetailedPreprocessingRecord
 int collect_skipped_ranges(struct collector *coll) {
@@ -67,21 +72,11 @@ int collect_skipped_ranges(struct collector *coll) {
 	GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
 	for(unsigned int i = 0; i < ranges->count; i++) {
-		struct extent	ext;
-		CXFile		file;
-		unsigned int	line, col, offset;
-
-		// Native files only, unless every file's functions are collected
-		clang_getExpansionLocation(clang_getRangeStart(ranges->ranges[i]), &file, &line, &col, &offset);
-		if(!coll->all_functions) {
-			char *path = file ? cxfile_path(file) : NULL;
-			int native = path && path_is_native(coll, path);
-			g_free(path);
-			if(!native)
-				continue;
-		}
+		struct extent ext;
 
 		get_extent(coll, ranges->ranges[i], &ext);
+		if(!g_hash_table_contains(coll->collected_files, GINT_TO_POINTER(ext.file_id)))
+			continue;
 
 		char *key = g_strdup_printf("%ld:%u:%u:%u:%u", ext.file_id, ext.begin_line, ext.begin_col, ext.end_line, ext.end_col);
 		if(!g_hash_table_add(seen, key))

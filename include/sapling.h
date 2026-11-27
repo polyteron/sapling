@@ -40,6 +40,15 @@ enum block_kind {
 	BK_return	= 8
 };
 
+// Symbol kinds, e_symbol_kind
+enum symbol_kind {
+	SK_function	= 0,
+	SK_variable	= 1,
+	SK_parameter	= 2,
+	SK_field	= 3,
+	SK_other	= 4
+};
+
 // cfg_edges.flags bits
 #define EDGE_REGULAR		(1 << 0)
 #define EDGE_BRANCH		(1 << 1)
@@ -80,13 +89,14 @@ struct node {
 };
 
 ////////////////////
+// first_node and last_node span the block's source; has_source marks a block that has source of its own
+// before any statement (a case label, a loop head with no condition), so it isn't pruned as empty
 struct block {
 	enum block_kind	kind;
 	int		branch_depth;
 	int		loop_depth;
 	long		first_node, last_node;
-	int		has_extent;
-	struct extent	ext;
+	int		has_source;
 };
 
 ////////////////////
@@ -96,11 +106,14 @@ struct edge {
 };
 
 ////////////////////
+// The callee is a function (direct call) or the variable, parameter or field a call through a pointer goes
+// through; usr is NULL for a computed call, which has no callee
 struct call_site {
-	long		node;
-	long		block;
-	char		*usr;		// NULL for calls through a pointer
-	char		*name;
+	long			node;
+	long			block;
+	enum symbol_kind	kind;
+	char			*usr;
+	char			*name;
 };
 
 ////////////////////
@@ -126,6 +139,7 @@ struct sql_statements {
 	sqlite3_stmt	*file_find;
 	sqlite3_stmt	*file_insert;
 	sqlite3_stmt	*file_set_hash;
+	sqlite3_stmt	*file_version;
 	sqlite3_stmt	*tu_find;
 	sqlite3_stmt	*tu_insert;
 	sqlite3_stmt	*tu_files_find;
@@ -133,6 +147,10 @@ struct sql_statements {
 	sqlite3_stmt	*skipped_insert;
 	sqlite3_stmt	*node_insert;
 	sqlite3_stmt	*function_insert;
+	sqlite3_stmt	*function_find;
+	sqlite3_stmt	*symbol_find;
+	sqlite3_stmt	*symbol_insert;
+	sqlite3_stmt	*tu_function_insert;
 	sqlite3_stmt	*function_set_blocks;
 	sqlite3_stmt	*block_insert;
 	sqlite3_stmt	*edge_insert;
@@ -160,6 +178,11 @@ struct collector {
 	GHashTable		*file_ids;
 	GHashTable		*file_hashes;
 
+	// USR -> symbols.id, for the run
+	GHashTable		*symbol_ids;
+	// file ids the current TU stored definitions from: its skipped ranges are kept for these
+	GHashTable		*collected_files;
+
 	// next trees.id, nested set ids run across the database
 	long			next_node_id;
 };
@@ -174,7 +197,6 @@ int		path_is_native(struct collector *, const char *);
 // locations.c
 void		get_extent(struct collector *, CXSourceRange, struct extent *);
 void		get_cursor_extent(struct collector *, CXCursor, struct extent *);
-void		extent_join(struct extent *, const struct extent *);
 
 // preprocessor.c
 int		collect_inclusions(struct collector *);
@@ -200,4 +222,7 @@ int		sql_tu_is_current(struct collector *, long, GBytes *, long *);
 int		sql_delete_tu(sqlite3 *, long);
 long		sql_insert_tu(struct collector *, long, GBytes *);
 int		sql_insert_function(struct collector *, struct function_data *);
+long		sql_find_function(struct collector *, const char *, long);
+long		sql_symbol_id(struct collector *, enum symbol_kind, const char *, const char *);
+int		sql_add_tu_function(struct collector *, long);
 int		sql_exec(sqlite3 *, const char *);

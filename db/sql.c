@@ -10,6 +10,9 @@
 #include "sapling.h"
 #include "schema.h"
 
+static int prepare(sqlite3 *, sqlite3_stmt **, const char *);
+static int step_done(sqlite3 *, sqlite3_stmt *, const char *);
+
 /////////////////////////////////
 int sql_exec(sqlite3 *db, const char *text) {
 
@@ -101,32 +104,43 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->file_insert,
 		"INSERT INTO \"files\" (e_origin_id, name) VALUES (?,?);");
 	result |= prepare(db, &sql->file_set_hash,
-		"UPDATE \"files\" SET hash = ? WHERE id = ?;");
+		"UPDATE \"files\" SET hash = ?1, version = version + 1 WHERE id = ?2 AND (hash IS NULL OR hash != ?1);");
+	result |= prepare(db, &sql->file_version,
+		"SELECT version FROM \"files\" WHERE id = ?;");
 	result |= prepare(db, &sql->tu_find,
 		"SELECT id, args_hash FROM \"translation_units\" WHERE file_id = ?;");
 	result |= prepare(db, &sql->tu_insert,
 		"INSERT INTO \"translation_units\" (file_id, args_hash) VALUES (?,?);");
 	result |= prepare(db, &sql->tu_files_find,
-		"SELECT f.id, f.name, t.hash FROM \"tu_files\" t JOIN \"files\" f ON f.id = t.file_id WHERE t.tu_id = ?;");
+		"SELECT f.id, f.name, f.hash, f.version, t.version FROM \"tu_files\" t JOIN \"files\" f ON f.id = t.file_id "
+		"WHERE t.tu_id = ?;");
 	result |= prepare(db, &sql->tu_file_insert,
-		"INSERT OR REPLACE INTO \"tu_files\" (tu_id, file_id, hash) VALUES (?,?,?);");
+		"INSERT OR REPLACE INTO \"tu_files\" (tu_id, file_id, version) VALUES (?,?,?);");
 	result |= prepare(db, &sql->skipped_insert,
 		"INSERT INTO \"skipped_ranges\" (tu_id, file_id, begin_line, begin_col, end_line, end_col) VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->node_insert,
-		"INSERT INTO \"trees\" (id, tu_id, e_node_kind, op_a, op_b, op_c, bound_right, depth, "
-		"file_id, begin_line, begin_col, end_line, end_col, flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?);");
+		"INSERT INTO \"trees\" (id, e_node_kind, op_a, op_b, op_c, bound_right, depth, "
+		"file_id, begin_line, begin_col, end_line, end_col, flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?);");
 	result |= prepare(db, &sql->function_insert,
-		"INSERT INTO \"functions\" (tu_id, name, usr, tree_id, file_id, begin_line, begin_col, end_line, end_col) "
-		"VALUES (?,?,?,?,?,?,?,?,?);");
+		"INSERT INTO \"functions\" (tu_id, symbol_id, tree_id, file_id, begin_line, begin_col, end_line, end_col) "
+		"VALUES (?,?,?,?,?,?,?,?);");
+	result |= prepare(db, &sql->function_find,
+		"SELECT f.id FROM \"functions\" f JOIN \"symbols\" s ON s.id = f.symbol_id WHERE s.usr = ? AND f.file_id = ?;");
+	result |= prepare(db, &sql->symbol_find,
+		"SELECT id FROM \"symbols\" WHERE usr = ?;");
+	result |= prepare(db, &sql->symbol_insert,
+		"INSERT INTO \"symbols\" (e_symbol_kind, usr, name) VALUES (?,?,?);");
+	result |= prepare(db, &sql->tu_function_insert,
+		"INSERT OR IGNORE INTO \"tu_functions\" (tu_id, function_id) VALUES (?,?);");
 	result |= prepare(db, &sql->function_set_blocks,
 		"UPDATE \"functions\" SET entry_block_id = ?, exit_block_id = ? WHERE id = ?;");
 	result |= prepare(db, &sql->block_insert,
-		"INSERT INTO \"basic_blocks\" (function_id, e_block_kind, branch_depth, loop_depth, first_node_id, last_node_id, "
-		"file_id, begin_line, begin_col, end_line, end_col) VALUES (?,?,?,?,?,?,?,?,?,?,?);");
+		"INSERT INTO \"basic_blocks\" (function_id, e_block_kind, branch_depth, loop_depth, first_node_id, last_node_id) "
+		"VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->edge_insert,
-		"INSERT INTO \"cfg_edges\" (function_id, flags, origin_id, dest_id) VALUES (?,?,?,?);");
+		"INSERT OR IGNORE INTO \"cfg_edges\" (function_id, flags, origin_id, dest_id) VALUES (?,?,?,?);");
 	result |= prepare(db, &sql->call_insert,
-		"INSERT INTO \"calls\" (origin_id, node_id, caller_func_id, callee_usr, callee_name) VALUES (?,?,?,?,?);");
+		"INSERT INTO \"calls\" (node_id, caller_id, callee_id) VALUES (?,?,?);");
 
 	return result;
 }
@@ -172,7 +186,8 @@ static int blob_equal(const void *a, int a_len, GBytes *b) {
 }
 
 /////////////////////////////////
-// Whether a TU is collected and up to date: same arguments, and every file it read unchanged
+// Whether a TU is collected and up to date: same arguments, and every file it read unchanged: no change
+// recorded since the TU was collected (version), and none since the last one recorded (hash)
 // Returns 1 when current; *tu_id is the existing TU's id, NONE when it isn't collected
 int sql_tu_is_current(struct collector *coll, long file_id, GBytes *args_hash, long *tu_id) {
 
@@ -193,11 +208,14 @@ int sql_tu_is_current(struct collector *coll, long file_id, GBytes *args_hash, l
 
 	sqlite3_bind_int64(sql->tu_files_find, 1, *tu_id);
 	while(current && sqlite3_step(sql->tu_files_find) == SQLITE_ROW) {
-		long		id   = sqlite3_column_int64(sql->tu_files_find, 0);
-		const char	*name = (const char *) sqlite3_column_text(sql->tu_files_find, 1);
-		GBytes		*now = file_current_hash(coll, id, name);
+		long		id      = sqlite3_column_int64(sql->tu_files_find, 0);
+		const char	*name   = (const char *) sqlite3_column_text(sql->tu_files_find, 1);
+		long		version = sqlite3_column_int64(sql->tu_files_find, 3);
+		long		seen    = sqlite3_column_int64(sql->tu_files_find, 4);
+		GBytes		*now    = file_current_hash(coll, id, name);
 
-		current = blob_equal(sqlite3_column_blob(sql->tu_files_find, 2), sqlite3_column_bytes(sql->tu_files_find, 2), now);
+		current = seen == version &&
+			  blob_equal(sqlite3_column_blob(sql->tu_files_find, 2), sqlite3_column_bytes(sql->tu_files_find, 2), now);
 	}
 	sqlite3_reset(sql->tu_files_find);
 
@@ -205,24 +223,184 @@ int sql_tu_is_current(struct collector *coll, long file_id, GBytes *args_hash, l
 }
 
 /////////////////////////////////
-// Remove everything collected for a TU
+// A definition another TU still defines, handed to that TU
+struct moved_function {
+	long	id;
+	long	file_id;
+	long	tu_id;
+};
+
+/////////////////////////////////
+// A definition no TU defines any more, with the range of its tree
+struct dead_function {
+	long	tree_id;
+	long	bound_right;
+};
+
+/////////////////////////////////
+// Remove a TU: it no longer defines anything; a definition it collected that other TUs still define is
+// handed to one of them along with the TU's skipped ranges for its file, and the rest of its definitions go
+// with their trees, blocks, edges and calls
 int sql_delete_tu(sqlite3 *db, long tu_id) {
 
-	char *text = g_strdup_printf(
-		"DELETE FROM \"calls\" WHERE caller_func_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
+	sqlite3_stmt	*kept = NULL, *move_function = NULL, *move_skipped = NULL, *dead = NULL, *drop_tree = NULL;
+	GArray		*moved = g_array_new(FALSE, FALSE, sizeof(struct moved_function));
+	GArray		*gone  = g_array_new(FALSE, FALSE, sizeof(struct dead_function));
+	char		*text;
+	int		result;
+
+	text = g_strdup_printf("DELETE FROM \"tu_functions\" WHERE tu_id = %ld;", tu_id);
+	result = sql_exec(db, text);
+	g_free(text);
+
+	result |= prepare(db, &kept,
+		"SELECT f.id, f.file_id, MIN(u.tu_id) FROM \"functions\" f "
+		"JOIN \"tu_functions\" u ON u.function_id = f.id WHERE f.tu_id = ? GROUP BY f.id;");
+	result |= prepare(db, &move_function,
+		"UPDATE \"functions\" SET tu_id = ? WHERE id = ?;");
+	result |= prepare(db, &move_skipped,
+		"UPDATE \"skipped_ranges\" SET tu_id = ?1 WHERE tu_id = ?2 AND file_id = ?3 "
+		"AND NOT EXISTS (SELECT 1 FROM \"skipped_ranges\" s WHERE s.tu_id = ?1 AND s.file_id = ?3);");
+	result |= prepare(db, &dead,
+		"SELECT f.tree_id, t.bound_right FROM \"functions\" f JOIN \"trees\" t ON t.id = f.tree_id WHERE f.tu_id = ?;");
+	result |= prepare(db, &drop_tree,
+		"DELETE FROM \"trees\" WHERE id BETWEEN ? AND ?;");
+
+	// read the definitions to move first, then move them: the query reads the rows being updated
+	if(result == SQLITE_OK) {
+		sqlite3_bind_int64(kept, 1, tu_id);
+		while(sqlite3_step(kept) == SQLITE_ROW) {
+			struct moved_function m = {
+				.id	 = sqlite3_column_int64(kept, 0),
+				.file_id = sqlite3_column_int64(kept, 1),
+				.tu_id	 = sqlite3_column_int64(kept, 2)
+			};
+			g_array_append_val(moved, m);
+		}
+
+		for(unsigned int i = 0; i < moved->len && result == SQLITE_OK; i++) {
+			struct moved_function *m = &g_array_index(moved, struct moved_function, i);
+
+			sqlite3_bind_int64(move_function, 1, m->tu_id);
+			sqlite3_bind_int64(move_function, 2, m->id);
+			result = step_done(db, move_function, "a definition to another TU") ? 1 : SQLITE_OK;
+
+			sqlite3_bind_int64(move_skipped, 1, m->tu_id);
+			sqlite3_bind_int64(move_skipped, 2, tu_id);
+			sqlite3_bind_int64(move_skipped, 3, m->file_id);
+			if(step_done(db, move_skipped, "skipped ranges to another TU"))
+				result = 1;
+		}
+	}
+
+	// what is still the TU's no other TU defines: its trees go by their ranges
+	if(result == SQLITE_OK) {
+		sqlite3_bind_int64(dead, 1, tu_id);
+		while(sqlite3_step(dead) == SQLITE_ROW) {
+			struct dead_function d = {
+				.tree_id	= sqlite3_column_int64(dead, 0),
+				.bound_right	= sqlite3_column_int64(dead, 1)
+			};
+			g_array_append_val(gone, d);
+		}
+
+		for(unsigned int i = 0; i < gone->len && result == SQLITE_OK; i++) {
+			struct dead_function *d = &g_array_index(gone, struct dead_function, i);
+
+			sqlite3_bind_int64(drop_tree, 1, d->tree_id);
+			sqlite3_bind_int64(drop_tree, 2, d->bound_right);
+			result = step_done(db, drop_tree, "removal of a tree") ? 1 : SQLITE_OK;
+		}
+	}
+
+	sqlite3_finalize(kept);
+	sqlite3_finalize(move_function);
+	sqlite3_finalize(move_skipped);
+	sqlite3_finalize(dead);
+	sqlite3_finalize(drop_tree);
+	g_array_free(moved, TRUE);
+	g_array_free(gone, TRUE);
+
+	if(result != SQLITE_OK) {
+		fprintf(stderr, "sql_delete_tu() - cannot remove TU %ld: %s\n", tu_id, sqlite3_errmsg(db));
+		return result;
+	}
+
+	text = g_strdup_printf(
+		"DELETE FROM \"calls\" WHERE caller_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
 		"DELETE FROM \"cfg_edges\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
 		"DELETE FROM \"basic_blocks\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
 		"DELETE FROM \"functions\" WHERE tu_id = %ld;"
-		"DELETE FROM \"trees\" WHERE tu_id = %ld;"
 		"DELETE FROM \"skipped_ranges\" WHERE tu_id = %ld;"
 		"DELETE FROM \"tu_files\" WHERE tu_id = %ld;"
 		"DELETE FROM \"translation_units\" WHERE id = %ld;",
-		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);
+		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);
 
-	int result = sql_exec(db, text);
+	result = sql_exec(db, text);
 	g_free(text);
 
 	return result;
+}
+
+/////////////////////////////////
+// symbols.id of a USR, added when it is new; looked up once per run
+long sql_symbol_id(struct collector *coll, enum symbol_kind kind, const char *usr, const char *name) {
+
+	struct sql_statements	*sql = &coll->sql;
+	gpointer		value;
+	long			id = NONE;
+
+	if(g_hash_table_lookup_extended(coll->symbol_ids, usr, NULL, &value))
+		return GPOINTER_TO_INT(value);
+
+	sqlite3_bind_text(sql->symbol_find, 1, usr, -1, SQLITE_TRANSIENT);
+	if(sqlite3_step(sql->symbol_find) == SQLITE_ROW)
+		id = sqlite3_column_int64(sql->symbol_find, 0);
+	sqlite3_reset(sql->symbol_find);
+
+	if(id == NONE) {
+		sqlite3_bind_int(sql->symbol_insert, 1, kind);
+		sqlite3_bind_text(sql->symbol_insert, 2, usr, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(sql->symbol_insert, 3, name ? name : "", -1, SQLITE_TRANSIENT);
+		if(sqlite3_step(sql->symbol_insert) == SQLITE_DONE)
+			id = sqlite3_last_insert_rowid(coll->db);
+		else
+			fprintf(stderr, "sql_symbol_id() - cannot add '%s': %s\n", usr, sqlite3_errmsg(coll->db));
+		sqlite3_reset(sql->symbol_insert);
+	}
+
+	if(id != NONE)
+		g_hash_table_insert(coll->symbol_ids, g_strdup(usr), GINT_TO_POINTER(id));
+
+	return id;
+}
+
+/////////////////////////////////
+// The stored definition with this USR in this file, NONE when there is none
+long sql_find_function(struct collector *coll, const char *usr, long file_id) {
+
+	struct sql_statements	*sql = &coll->sql;
+	long			id = NONE;
+
+	sqlite3_bind_text(sql->function_find, 1, usr, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(sql->function_find, 2, file_id);
+	if(sqlite3_step(sql->function_find) == SQLITE_ROW)
+		id = sqlite3_column_int64(sql->function_find, 0);
+	sqlite3_reset(sql->function_find);
+
+	return id;
+}
+
+/////////////////////////////////
+// Record that the current TU defines a function
+int sql_add_tu_function(struct collector *coll, long function_id) {
+
+	struct sql_statements	*sql = &coll->sql;
+
+	sqlite3_bind_int64(sql->tu_function_insert, 1, coll->tu_id);
+	sqlite3_bind_int64(sql->tu_function_insert, 2, function_id);
+
+	return step_done(coll->db, sql->tu_function_insert, "the function to its TU");
 }
 
 /////////////////////////////////
@@ -297,27 +475,29 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		struct node *node = &g_array_index(fd->nodes, struct node, i);
 
 		sqlite3_bind_int64(sql->node_insert, 1, base + i);
-		sqlite3_bind_int64(sql->node_insert, 2, coll->tu_id);
-		sqlite3_bind_int(sql->node_insert, 3, node->kind);
-		bind_id(sql->node_insert, 4, base, node->op[0]);
-		bind_id(sql->node_insert, 5, base, node->op[1]);
-		bind_id(sql->node_insert, 6, base, node->op[2]);
-		sqlite3_bind_int64(sql->node_insert, 7, base + node->bound_right);
-		sqlite3_bind_int(sql->node_insert, 8, node->depth);
-		bind_extent(sql->node_insert, 9, &node->ext);
-		sqlite3_bind_int(sql->node_insert, 14, node->ext.flags);
+		sqlite3_bind_int(sql->node_insert, 2, node->kind);
+		bind_id(sql->node_insert, 3, base, node->op[0]);
+		bind_id(sql->node_insert, 4, base, node->op[1]);
+		bind_id(sql->node_insert, 5, base, node->op[2]);
+		sqlite3_bind_int64(sql->node_insert, 6, base + node->bound_right);
+		sqlite3_bind_int(sql->node_insert, 7, node->depth);
+		bind_extent(sql->node_insert, 8, &node->ext);
+		sqlite3_bind_int(sql->node_insert, 13, node->ext.flags);
 		errors += step_done(db, sql->node_insert, "a node");
 	}
 	coll->next_node_id = base + fd->nodes->len;
 
 	sqlite3_bind_int64(sql->function_insert, 1, coll->tu_id);
-	sqlite3_bind_text(sql->function_insert, 2, fd->name, -1, SQLITE_STATIC);
-	sqlite3_bind_text(sql->function_insert, 3, fd->usr, -1, SQLITE_STATIC);
-	sqlite3_bind_int64(sql->function_insert, 4, base);
-	bind_extent(sql->function_insert, 5, &fd->ext);
+	sqlite3_bind_int64(sql->function_insert, 2, sql_symbol_id(coll, SK_function, fd->usr, fd->name));
+	sqlite3_bind_int64(sql->function_insert, 3, base);
+	bind_extent(sql->function_insert, 4, &fd->ext);
 	if(step_done(db, sql->function_insert, "the function"))
 		return 1;
 	long function_id = sqlite3_last_insert_rowid(db);
+	errors += sql_add_tu_function(coll, function_id);
+
+	// the TU keeps its skipped ranges for the files it stores definitions from
+	g_hash_table_add(coll->collected_files, GINT_TO_POINTER(fd->ext.file_id));
 
 	// Block ids come from the database, in block order
 	long block_ids[fd->blocks->len + 1];
@@ -331,13 +511,6 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		sqlite3_bind_int(stmt, 4, block->loop_depth);
 		bind_id(stmt, 5, base, block->first_node);
 		bind_id(stmt, 6, base, block->last_node);
-		if(block->has_extent) {
-			bind_extent(stmt, 7, &block->ext);
-		}
-		else {
-			for(int col = 7; col <= 11; col++)
-				sqlite3_bind_null(stmt, col);
-		}
 		errors += step_done(db, stmt, "a block");
 		block_ids[i] = sqlite3_last_insert_rowid(db);
 	}
@@ -363,11 +536,12 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		if(call->block == NONE)
 			continue;
 
-		sqlite3_bind_int64(sql->call_insert, 1, block_ids[call->block]);
-		sqlite3_bind_int64(sql->call_insert, 2, base + call->node);
-		sqlite3_bind_int64(sql->call_insert, 3, function_id);
-		sqlite3_bind_text(sql->call_insert, 4, call->usr, -1, SQLITE_STATIC);
-		sqlite3_bind_text(sql->call_insert, 5, call->name, -1, SQLITE_STATIC);
+		sqlite3_bind_int64(sql->call_insert, 1, base + call->node);
+		sqlite3_bind_int64(sql->call_insert, 2, function_id);
+		if(call->usr)
+			sqlite3_bind_int64(sql->call_insert, 3, sql_symbol_id(coll, call->kind, call->usr, call->name));
+		else
+			sqlite3_bind_null(sql->call_insert, 3);
 		errors += step_done(db, sql->call_insert, "a call");
 	}
 

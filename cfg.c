@@ -42,7 +42,7 @@ static long new_block(struct cfg_ctx *ctx, enum block_kind kind) {
 		.loop_depth	= ctx->loop_depth,
 		.first_node	= NONE,
 		.last_node	= NONE,
-		.has_extent	= 0
+		.has_source	= 0
 	};
 
 	g_array_append_val(ctx->fd->blocks, block);
@@ -63,20 +63,6 @@ static void add_edge(struct function_data *fd, long origin, long dest, unsigned 
 }
 
 ////////////////////
-static void block_extend(struct block *block, const struct extent *ext) {
-
-	if(!block->has_extent) {
-		block->ext = *ext;
-		block->has_extent = 1;
-	}
-	else {
-		extent_join(&block->ext, ext);
-	}
-
-	return;
-}
-
-////////////////////
 // Put a statement or condition node in a block; the calls inside it belong to the block
 static void append_node(struct cfg_ctx *ctx, long block_idx, long node_idx) {
 
@@ -86,8 +72,8 @@ static void append_node(struct cfg_ctx *ctx, long block_idx, long node_idx) {
 
 	if(block->first_node == NONE)
 		block->first_node = node_idx;
-	block->last_node = node_idx;
-	block_extend(block, &node->ext);
+	block->last_node  = node_idx;
+	block->has_source = 1;
 
 	for(unsigned int i = 0; i < fd->calls->len; i++) {
 		struct call_site *call = &g_array_index(fd->calls, struct call_site, i);
@@ -275,13 +261,9 @@ static long build_for(struct cfg_ctx *ctx, long idx, long cur) {
 		append_node(ctx, head, node.op[1]);
 	}
 	else {
-		// No condition: the head is the for header itself, up to the body
-		struct extent header = node.ext;
-		if(body != NONE) {
-			header.end_line = NODE(fd, body).ext.begin_line;
-			header.end_col  = NODE(fd, body).ext.begin_col;
-		}
-		block_extend(&BLOCK(fd, head), &header);
+		// No condition: the head's source is the for statement's first line, the loop node with no last node
+		BLOCK(fd, head).first_node = idx;
+		BLOCK(fd, head).has_source = 1;
 	}
 
 	ctx->loop_depth++;
@@ -356,18 +338,10 @@ static long build_case(struct cfg_ctx *ctx, long idx, long cur) {
 	if(is_default)
 		ctx->has_default = 1;
 
-	// The block starts at the label: from the case keyword through its value
-	struct extent label = node.ext;
-	long value = node.op[1] != NONE ? node.op[1] : node.op[0];
-	if(value != NONE) {
-		label.end_line = NODE(fd, value).ext.end_line;
-		label.end_col  = NODE(fd, value).ext.end_col;
-	}
-	else {
-		label.end_line = label.begin_line;
-		label.end_col  = label.begin_col;
-	}
-	block_extend(&BLOCK(fd, block), &label);
+	// The block's source starts at the label: the case node, through its value until statements follow
+	BLOCK(fd, block).first_node = idx;
+	BLOCK(fd, block).last_node  = node.op[1] != NONE ? node.op[1] : node.op[0];
+	BLOCK(fd, block).has_source = 1;
 
 	long body = body_child(fd, idx);
 
@@ -490,7 +464,7 @@ static void prune_empty_blocks(struct function_data *fd) {
 		struct edge	*edge = &g_array_index(fd->edges, struct edge, i);
 		struct block	*block = &BLOCK(fd, edge->origin);
 
-		if(block->kind == BK_normal && block->first_node == NONE && !block->has_extent
+		if(block->kind == BK_normal && block->first_node == NONE && !block->has_source
 		   && n_out[edge->origin] == 1 && edge->flags == EDGE_REGULAR && edge->dest != edge->origin)
 			forward[edge->origin] = edge->dest;
 	}

@@ -67,23 +67,3 @@ void get_cursor_extent(struct collector *coll, CXCursor cursor, struct extent *e
 
 	return;
 }
-
-////////////////////
-// Grow an extent to cover another in the same file
-void extent_join(struct extent *ext, const struct extent *add) {
-
-	if(add->file_id != ext->file_id)
-		return;
-
-	if(add->begin_line < ext->begin_line || (add->begin_line == ext->begin_line && add->begin_col < ext->begin_col)) {
-		ext->begin_line = add->begin_line;
-		ext->begin_col  = add->begin_col;
-	}
-	if(add->end_line > ext->end_line || (add->end_line == ext->end_line && add->end_col > ext->end_col)) {
-		ext->end_line = add->end_line;
-		ext->end_col  = add->end_col;
-	}
-	ext->flags |= add->flags;
-
-	return;
-}
