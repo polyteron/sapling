@@ -5,7 +5,7 @@
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sapling.sql
-#define SCHEMA_VERSION	"0.7.0"
+#define SCHEMA_VERSION	"0.8.0"
 
 // Node kinds, Redwood's e_tree_kind ids (db/sapling.sql)
 enum tree_kind {
