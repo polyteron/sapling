@@ -181,6 +181,13 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 		"INSERT OR IGNORE INTO \"cfg_edges\" (function_id, flags, origin_id, dest_id) VALUES (?,?,?,?);");
 	result |= prepare(db, &sql->call_insert,
 		"INSERT INTO \"calls\" (node_id, caller_id, callee_id) VALUES (?,?,?);");
+	// [Claude] SRG
+	result |= prepare(db, &sql->occurrence_insert,
+		"INSERT OR IGNORE INTO \"sym_locations\" (symbol_id, file_id, line, col) VALUES (?,?,?,?);");
+	result |= prepare(db, &sql->occurrence_find,
+		"SELECT id FROM \"sym_locations\" WHERE file_id = ? AND line = ? AND col = ? AND symbol_id = ?;");
+	result |= prepare(db, &sql->srg_edge_insert,
+		"INSERT OR IGNORE INTO \"srg_edges\" (occ_a_id, occ_b_id, reltype_id) VALUES (?,?,?);");
 
 	return result;
 }
@@ -275,6 +282,10 @@ struct moved_function {
 struct dead_function {
 	long	tree_id;
 	long	bound_right;
+	// [Claude] the function's extent: its occurrences are the ones inside it
+	long		file_id;
+	unsigned int	begin_line, begin_col;
+	unsigned int	end_line, end_col;
 };
 
 /////////////////////////////////
@@ -284,6 +295,7 @@ struct dead_function {
 int sql_delete_tu(sqlite3 *db, long tu_id) {
 
 	sqlite3_stmt	*kept = NULL, *move_function = NULL, *move_skipped = NULL, *dead = NULL, *drop_tree = NULL;
+	sqlite3_stmt	*drop_srg_edges = NULL, *drop_occurrences = NULL;	// [Claude]
 	GArray		*moved = g_array_new(FALSE, FALSE, sizeof(struct moved_function));
 	GArray		*gone  = g_array_new(FALSE, FALSE, sizeof(struct dead_function));
 	char		*text;
@@ -301,10 +313,20 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 	result |= prepare(db, &move_skipped,
 		"UPDATE \"skipped_ranges\" SET tu_id = ?1 WHERE tu_id = ?2 AND file_id = ?3 "
 		"AND NOT EXISTS (SELECT 1 FROM \"skipped_ranges\" s WHERE s.tu_id = ?1 AND s.file_id = ?3);");
+	// [Claude] extent columns added
 	result |= prepare(db, &dead,
-		"SELECT f.tree_id, t.bound_right FROM \"functions\" f JOIN \"trees\" t ON t.id = f.tree_id WHERE f.tu_id = ?;");
+		"SELECT f.tree_id, t.bound_right, f.file_id, f.begin_line, f.begin_col, f.end_line, f.end_col "
+		"FROM \"functions\" f JOIN \"trees\" t ON t.id = f.tree_id WHERE f.tu_id = ?;");
 	result |= prepare(db, &drop_tree,
 		"DELETE FROM \"trees\" WHERE id BETWEEN ? AND ?;");
+	// [Claude] occurrences inside a function's extent, and their edges: both ends of an edge are in one
+	// expression, so occ_a_id finds them all
+#define IN_EXTENT "file_id = ?1 AND (line > ?2 OR (line = ?2 AND col >= ?3)) AND (line < ?4 OR (line = ?4 AND col < ?5))"
+	result |= prepare(db, &drop_srg_edges,
+		"DELETE FROM \"srg_edges\" WHERE occ_a_id IN (SELECT id FROM \"sym_locations\" WHERE " IN_EXTENT ");");
+	result |= prepare(db, &drop_occurrences,
+		"DELETE FROM \"sym_locations\" WHERE " IN_EXTENT ";");
+#undef IN_EXTENT
 
 	// read the definitions to move first, then move them: the query reads the rows being updated
 	if(result == SQLITE_OK) {
@@ -339,7 +361,12 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 		while(sqlite3_step(dead) == SQLITE_ROW) {
 			struct dead_function d = {
 				.tree_id	= sqlite3_column_int64(dead, 0),
-				.bound_right	= sqlite3_column_int64(dead, 1)
+				.bound_right	= sqlite3_column_int64(dead, 1),
+				.file_id	= sqlite3_column_int64(dead, 2),	// [Claude]
+				.begin_line	= sqlite3_column_int(dead, 3),
+				.begin_col	= sqlite3_column_int(dead, 4),
+				.end_line	= sqlite3_column_int(dead, 5),
+				.end_col	= sqlite3_column_int(dead, 6)
 			};
 			g_array_append_val(gone, d);
 		}
@@ -350,6 +377,17 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 			sqlite3_bind_int64(drop_tree, 1, d->tree_id);
 			sqlite3_bind_int64(drop_tree, 2, d->bound_right);
 			result = step_done(db, drop_tree, "removal of a tree") ? 1 : SQLITE_OK;
+
+			// [Claude] edges first, they are found through the occurrences
+			sqlite3_stmt *drops[2] = { drop_srg_edges, drop_occurrences };
+			for(int j = 0; j < 2 && result == SQLITE_OK; j++) {
+				sqlite3_bind_int64(drops[j], 1, d->file_id);
+				sqlite3_bind_int(drops[j], 2, d->begin_line);
+				sqlite3_bind_int(drops[j], 3, d->begin_col);
+				sqlite3_bind_int(drops[j], 4, d->end_line);
+				sqlite3_bind_int(drops[j], 5, d->end_col);
+				result = step_done(db, drops[j], "removal of SRG rows") ? 1 : SQLITE_OK;
+			}
 		}
 	}
 
@@ -358,6 +396,8 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 	sqlite3_finalize(move_skipped);
 	sqlite3_finalize(dead);
 	sqlite3_finalize(drop_tree);
+	sqlite3_finalize(drop_srg_edges);	// [Claude]
+	sqlite3_finalize(drop_occurrences);	// [Claude]
 	g_array_free(moved, TRUE);
 	g_array_free(gone, TRUE);
 
@@ -584,6 +624,54 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 			sqlite3_bind_null(sql->call_insert, 3);
 		errors += step_done(db, sql->call_insert, "a call");
 	}
+
+	// [Claude] occurrence ids come from the database; one already there (a macro expansion naming the symbol
+	// more than once) is reused
+	long *occ_ids = g_new(long, fd->occurrences->len + 1);
+	for(unsigned int i = 0; i < fd->occurrences->len; i++) {
+		struct occurrence *occ = &g_array_index(fd->occurrences, struct occurrence, i);
+		long symbol_id = sql_symbol_id(coll, occ->kind, occ->usr, occ->name);
+
+		occ_ids[i] = NONE;
+
+		sqlite3_bind_int64(sql->occurrence_insert, 1, symbol_id);
+		sqlite3_bind_int64(sql->occurrence_insert, 2, occ->file_id);
+		sqlite3_bind_int(sql->occurrence_insert, 3, occ->line);
+		sqlite3_bind_int(sql->occurrence_insert, 4, occ->col);
+		if(step_done(db, sql->occurrence_insert, "an occurrence")) {
+			errors++;
+			continue;
+		}
+
+		if(sqlite3_changes(db)) {
+			occ_ids[i] = sqlite3_last_insert_rowid(db);
+			continue;
+		}
+
+		sqlite3_bind_int64(sql->occurrence_find, 1, occ->file_id);
+		sqlite3_bind_int(sql->occurrence_find, 2, occ->line);
+		sqlite3_bind_int(sql->occurrence_find, 3, occ->col);
+		sqlite3_bind_int64(sql->occurrence_find, 4, symbol_id);
+		if(sqlite3_step(sql->occurrence_find) == SQLITE_ROW)
+			occ_ids[i] = sqlite3_column_int64(sql->occurrence_find, 0);
+		sqlite3_reset(sql->occurrence_find);
+	}
+
+	// [Claude] adirectional: stored once, lower occurrence id first; an edge collapsed onto one occurrence is dropped
+	for(unsigned int i = 0; i < fd->srg_edges->len; i++) {
+		struct srg_edge *edge = &g_array_index(fd->srg_edges, struct srg_edge, i);
+		long a = occ_ids[edge->a];
+		long b = occ_ids[edge->b];
+
+		if(a == NONE || b == NONE || a == b)
+			continue;
+
+		sqlite3_bind_int64(sql->srg_edge_insert, 1, a < b ? a : b);
+		sqlite3_bind_int64(sql->srg_edge_insert, 2, a < b ? b : a);
+		sqlite3_bind_int(sql->srg_edge_insert, 3, edge->kind);
+		errors += step_done(db, sql->srg_edge_insert, "an SRG edge");
+	}
+	g_free(occ_ids);
 
 	return errors;
 }

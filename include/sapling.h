@@ -53,6 +53,18 @@ enum symbol_kind {
 	SK_other	= 4
 };
 
+// [Claude] Relation kinds, e_sem_rel_type
+enum sem_rel {
+	SR_copy		= 0,
+	SR_operation	= 1,
+	SR_subscript	= 2,
+	SR_reference	= 3,
+	SR_comparison	= 4,
+	SR_argument	= 5,
+	SR_return	= 6,
+	SR_member	= 7
+};
+
 // cfg_edges.flags bits
 #define EDGE_REGULAR		(1 << 0)
 #define EDGE_BRANCH		(1 << 1)
@@ -121,6 +133,24 @@ struct call_site {
 };
 
 ////////////////////
+// [Claude] A reference to (or the declaration of) a variable, parameter, field or function in an expression,
+// at its expansion location; usr and name are the referenced declaration's
+struct occurrence {
+	enum symbol_kind	kind;
+	char			*usr;
+	char			*name;
+	long			file_id;
+	unsigned int		line, col;
+};
+
+////////////////////
+// [Claude] SRG edge between two occurrences of one expression, indexes into function_data.occurrences
+struct srg_edge {
+	long		a, b;
+	enum sem_rel	kind;
+};
+
+////////////////////
 // One function definition being collected
 struct function_data {
 	CXCursor	cursor;
@@ -133,6 +163,8 @@ struct function_data {
 	GArray		*edges;		// struct edge
 	GArray		*calls;		// struct call_site
 	GArray		*gotos;		// long, goto nodes whose label is resolved after the walk
+	GArray		*occurrences;	// struct occurrence [Claude]
+	GArray		*srg_edges;	// struct srg_edge [Claude]
 
 	long		entry, exit;
 };
@@ -159,6 +191,9 @@ struct sql_statements {
 	sqlite3_stmt	*block_insert;
 	sqlite3_stmt	*edge_insert;
 	sqlite3_stmt	*call_insert;
+	sqlite3_stmt	*occurrence_insert;	// [Claude]
+	sqlite3_stmt	*occurrence_find;	// [Claude]
+	sqlite3_stmt	*srg_edge_insert;	// [Claude]
 };
 
 ////////////////////
@@ -209,10 +244,15 @@ int		collect_skipped_ranges(struct collector *);
 // statements.c
 void		build_function_tree(struct collector *, struct function_data *);
 long		add_node(struct function_data *, struct collector *, enum tree_kind, CXCursor, int);
+GArray *	cursor_children(CXCursor);					// [Claude] exported for srg.c
 
 // expressions.c
 long		add_expression(struct collector *, struct function_data *, CXCursor, int);
 void		add_calls_within(struct collector *, struct function_data *, CXCursor, int);
+enum symbol_kind	callee_kind(CXCursor);					// [Claude] exported for srg.c
+
+// srg.c [Claude]
+void		build_function_srg(struct collector *, struct function_data *);
 
 // cfg.c
 void		build_function_cfg(struct function_data *);

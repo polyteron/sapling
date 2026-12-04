@@ -32,7 +32,8 @@ static enum CXChildVisitResult callee_visitor(CXCursor cursor, CXCursor parent, 
 
 ////////////////////
 // Symbol kind of a callee's declaration
-static enum symbol_kind callee_kind(CXCursor callee) {
+// [Claude] no longer static: srg.c uses it for any referenced declaration
+enum symbol_kind callee_kind(CXCursor callee) {
 
 	switch(clang_getCursorKind(callee)) {
 		case CXCursor_FunctionDecl:	return SK_function;

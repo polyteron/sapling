@@ -8,7 +8,7 @@ CC		?= cc
 CFLAGS		+= -std=gnu11 -Wall -O2 -g -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3) -I$(shell $(LLVM_CONFIG) --includedir)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(shell $(LLVM_CONFIG) --libdir) -lclang
 
-OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o db/sql.o
+OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o srg.o db/sql.o
 
 sapling: $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)

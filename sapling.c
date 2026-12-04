@@ -95,6 +95,15 @@ static void free_function_data(struct function_data *fd) {
 		g_free(call->name);
 	}
 
+	// [Claude] occurrences own their USR and name
+	for(unsigned int i = 0; i < fd->occurrences->len; i++) {
+		struct occurrence *occ = &g_array_index(fd->occurrences, struct occurrence, i);
+		g_free(occ->usr);
+		g_free(occ->name);
+	}
+	g_array_free(fd->occurrences, TRUE);
+	g_array_free(fd->srg_edges, TRUE);
+
 	g_array_free(fd->nodes, TRUE);
 	g_array_free(fd->blocks, TRUE);
 	g_array_free(fd->edges, TRUE);
@@ -119,6 +128,8 @@ static int collect_function(struct collector *coll, CXCursor cursor) {
 		.edges	= g_array_new(FALSE, FALSE, sizeof(struct edge)),
 		.calls	= g_array_new(FALSE, FALSE, sizeof(struct call_site)),
 		.gotos	= g_array_new(FALSE, FALSE, sizeof(long)),
+		.occurrences	= g_array_new(FALSE, FALSE, sizeof(struct occurrence)),	// [Claude]
+		.srg_edges	= g_array_new(FALSE, FALSE, sizeof(struct srg_edge)),	// [Claude]
 		.entry	= NONE,
 		.exit	= NONE
 	};
@@ -127,6 +138,7 @@ static int collect_function(struct collector *coll, CXCursor cursor) {
 
 	build_function_tree(coll, &fd);
 	build_function_cfg(&fd);
+	build_function_srg(coll, &fd);		// [Claude]
 	int errors = sql_insert_function(coll, &fd);
 
 	free_function_data(&fd);

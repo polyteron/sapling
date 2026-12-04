@@ -35,7 +35,8 @@ static enum CXChildVisitResult children_visitor(CXCursor cursor, CXCursor parent
 
 ////////////////////
 // Direct children of a cursor, g_array_free() it
-static GArray * cursor_children(CXCursor cursor) {
+// [Claude] no longer static: srg.c uses it
+GArray * cursor_children(CXCursor cursor) {
 
 	GArray *children = g_array_new(FALSE, FALSE, sizeof(CXCursor));
 	clang_visitChildren(cursor, &children_visitor, children);
