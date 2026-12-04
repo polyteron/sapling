@@ -24,7 +24,8 @@ void get_extent(struct collector *coll, CXSourceRange range, struct extent *ext)
 	ext->file_id = file_id_for(coll, file);
 
 	// A macro expansion's end can land on the macro name: keep the extent at least as long as its start
-	if(end_file != file || ext->end_line < ext->begin_line || (ext->end_line == ext->begin_line && ext->end_col < ext->begin_col)) {
+	if(end_file != file || ext->end_line < ext->begin_line || 
+	 	(ext->end_line == ext->begin_line && ext->end_col < ext->begin_col)) {
 		ext->end_line = ext->begin_line;
 		ext->end_col  = ext->begin_col;
 	}

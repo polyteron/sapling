@@ -291,12 +291,12 @@ int main(int argc,char **argv) {
 		usage(argv[0], stderr, 1);
 
 	struct collector coll = {
-		.root		= resolve_path(".", root ? root : build_dir),
-		.all_functions	= all_functions,
-		.force		= force,
-		.file_ids	= g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
-		.file_hashes	= g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) g_bytes_unref),
-		.symbol_ids	= g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+		.root		 = resolve_path(".", root ? root : build_dir),
+		.all_functions	 = all_functions,
+		.force		 = force,
+		.file_ids	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+		.file_hashes	 = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) g_bytes_unref),
+		.symbol_ids	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
 		.collected_files = g_hash_table_new(g_direct_hash, g_direct_equal),
 		.tu_id		= NONE
 	};
