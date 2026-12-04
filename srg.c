@@ -4,17 +4,20 @@
 // expressions is an occurrence; two occurrences of one expression are joined by an edge whose kind is the
 // operator where their paths in the expression meet (no temporaries are stored):
 //
-//	=				copy; return when either side is a call's result, else reference when either
-//					side went through & or *
+//	=				copy; comparison when either side is a ?: condition, else return when either
+//					side is a call's result, else reference when either side went through & or *
 //	op=  + - * / % << >> & | ^	operation
-//	< > <= >= == !=			comparison
+//	< > <= >= == != && ||		comparison
+//	c ? a : b			no edges among c, a and b (second order); all pass up, c's occurrences
+//					marked as the condition: what the result goes to is selected by c, copied from
+//					a or b
 //	[]				subscript: the array side with the index side
 //	. ->				member: the base with the field
 //	call				argument: the callee with each argument's occurrences; only the callee passes
 //					up, marked as the call's result; arguments are not related to each other
 //	& *				mark the occurrences passing through them
 //
-// Anything else (&& || , ?: casts, parens, other unary operators) passes its operands' occurrences up with no
+// Anything else (, casts, parens, other unary operators, GNU's two-operand ?:) passes its operands' occurrences up with no
 // edges between them. A variable declared with an initializer is an occurrence at its name, related to the
 // initializer as by =. Nothing passes out of a statement.
 
@@ -33,6 +36,7 @@ struct srg_ref {
 
 #define REF_POINTER	(1 << 0)	// went through & or *
 #define REF_RESULT	(1 << 1)	// stands for a call's result
+#define REF_CONDITION	(1 << 2)	// in the condition of a ?:
 
 static GArray *	srg_walk(struct collector *, struct function_data *, CXCursor);
 
@@ -107,7 +111,9 @@ static void relate(struct function_data *fd, GArray *a, GArray *b, enum sem_rel 
 			if(ra->occ == rb->occ)
 				continue;
 
-			if(kind == SR_copy && (marks & REF_RESULT))
+			if(kind == SR_copy && (marks & REF_CONDITION))
+				edge.kind = SR_comparison;
+			else if(kind == SR_copy && (marks & REF_RESULT))
 				edge.kind = SR_return;
 			else if(kind == SR_copy && (marks & REF_POINTER))
 				edge.kind = SR_reference;
@@ -152,7 +158,9 @@ static int binary_relation(enum CXBinaryOperatorKind op) {
 		case CXBinaryOperator_LE:
 		case CXBinaryOperator_GE:
 		case CXBinaryOperator_EQ:
-		case CXBinaryOperator_NE:		return SR_comparison;
+		case CXBinaryOperator_NE:
+		case CXBinaryOperator_LAnd:
+		case CXBinaryOperator_LOr:		return SR_comparison;
 
 		default:				return -1;
 	}
@@ -273,6 +281,20 @@ static GArray * srg_walk(struct collector *coll, struct function_data *fd, CXCur
 
 		case CXCursor_CallExpr:
 			srg_call(coll, fd, cursor, refs);
+			break;
+
+		// c ? a : b: nothing related inside it; the condition's occurrences pass up marked
+		case CXCursor_ConditionalOperator:
+			children = cursor_children(cursor);
+			for(unsigned int i = 0; i < children->len; i++) {
+				GArray *part = srg_walk(coll, fd, g_array_index(children, CXCursor, i));
+
+				if(i == 0 && children->len == 3)
+					for(unsigned int j = 0; j < part->len; j++)
+						g_array_index(part, struct srg_ref, j).flags |= REF_CONDITION;
+				take_refs(refs, part);
+			}
+			g_array_free(children, TRUE);
 			break;
 
 		// the variable at its name, with its initializer as by =; nothing passes out of a declaration
