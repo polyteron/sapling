@@ -12,6 +12,7 @@
 
 static int prepare(sqlite3 *, sqlite3_stmt **, const char *);
 static int step_done(sqlite3 *, sqlite3_stmt *, const char *);
+static int sql_check_version(sqlite3 *, const char *);		// [Claude]
 
 /////////////////////////////////
 int sql_exec(sqlite3 *db, const char *text) {
@@ -74,11 +75,50 @@ int sql_db_open(sqlite3 **db, const char *filename) {
 	if(need_tables) {
 		result = sql_mk_tables(*db);
 
-		if(result != SQLITE_OK) {
-			sqlite3_close(*db);
-			*db = NULL;
-		}
+		// [Claude] a new database records the schema version it was made with
+		if(result == SQLITE_OK)
+			result = sql_exec(*db, "INSERT INTO \"meta\" (key, value) VALUES ('schema_version', '" SCHEMA_VERSION "');");
 	}
+	else {
+		// [Claude] an existing database must carry this schema version
+		result = sql_check_version(*db, filename);
+	}
+
+	if(result != SQLITE_OK) {
+		sqlite3_close(*db);
+		*db = NULL;
+	}
+
+	return result;
+}
+
+/////////////////////////////////
+// [Claude] SQLITE_OK when meta.schema_version is SCHEMA_VERSION; a database without the row (or the meta table)
+// predates versioning and fails
+static int sql_check_version(sqlite3 *db, const char *filename) {
+
+	sqlite3_stmt	*stmt;
+	int		result = SQLITE_ERROR;
+
+	if(sqlite3_prepare_v2(db, "SELECT value FROM \"meta\" WHERE key = 'schema_version';", -1, &stmt, NULL) != SQLITE_OK) {
+		fprintf(stderr, "sql_check_version() - '%s' has no schema version: %s\n", filename, sqlite3_errmsg(db));
+		return result;
+	}
+
+	if(sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *version = (const char *) sqlite3_column_text(stmt, 0);
+
+		if(version && strcmp(version, SCHEMA_VERSION) == 0)
+			result = SQLITE_OK;
+		else
+			fprintf(stderr, "sql_check_version() - '%s' has schema version %s, this collector writes %s\n",
+				filename, version ? version : "(null)", SCHEMA_VERSION);
+	}
+	else {
+		fprintf(stderr, "sql_check_version() - '%s' has no schema version\n", filename);
+	}
+
+	sqlite3_finalize(stmt);
 
 	return result;
 }

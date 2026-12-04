@@ -11,6 +11,7 @@
 -- PRAGMA foreign_keys = ON
 
 -- KEY/VALUES
+-- schema_version	(SCHEMA_VERSION in include/sapling.h, written when the database is made) [Claude]
 -- clang_version
 -- compile_db		(path of compile_commands.json)
 -- collector_version
@@ -24,7 +25,6 @@ CREATE TABLE "meta" (
         key             TEXT,
         value           TEXT
 ) STRICT;
-
 
 ----------------------------------------
 DROP TABLE IF EXISTS "e_file_origin";
@@ -325,3 +325,49 @@ CREATE TABLE "calls" (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX "calls_caller" ON "calls" (caller_id);
 CREATE INDEX "calls_callee" ON "calls" (callee_id);
+
+--- ADDED 02 Dec 2026: semantic relation graph support
+----------------------------------------
+DROP TABLE IF EXISTS "sym_locations"; 
+----------------------------------------
+CREATE TABLE "sym_locations" (
+	symbol_id	INTEGER PRIMARY KEY REFERENCES symbols(id),
+	file_id		INTEGER NOT NULL REFERENCES files(id),
+	line		INTEGER NOT NULL,
+	col		INTEGER NOT NULL
+	-- These below might be used for a DFG
+	-- block_id	INTEGER REFERENCES basic_blocks,
+	-- seq_num	INTEGER
+) WITHOUT ROWID, STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "e_sem_rel_type";
+----------------------------------------
+CREATE TABLE "e_sem_rel_type" (
+	id	INTEGER NOT NULL PRIMARY KEY,
+	label	TEXT
+);
+------
+INSERT INTO "e_sem_rel_type" (id, label) VALUES
+	(0, 'copy'),
+	(1, 'operation'),  -- arithmetic, bit-wise logic/shifting
+	(2, 'subscript'),  -- as index, or array
+	(3, 'reference'),  -- pointer alias or dereference
+	(4, 'comparison'), -- relational operator
+	(5, 'argument'),   -- argument/parameter association
+	(6, 'return'),	   -- return by function
+			   -- related as struct/member
+	(7, 'member');     
+--
+-- Semantic relation graph. For any variable, it models
+-- the all 1st order relations and association types.
+--
+----------------------------------------
+DROP TABLE IF EXISTS "srg_edges";
+----------------------------------------
+CREATE TABLE "srg_edges" (
+	sym_a_id	INTEGER NOT NULL REFERENCES symbols(id),
+	sym_b_id	INTEGER NOT NULL REFERENCES symbols(id),
+	reltype_id	INTEGER NOT NULL REFERENCES e_sem_rel_type(id)
+) STRICT;
+
