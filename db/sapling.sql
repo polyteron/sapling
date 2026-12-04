@@ -330,15 +330,21 @@ CREATE INDEX "calls_callee" ON "calls" (callee_id);
 ----------------------------------------
 DROP TABLE IF EXISTS "sym_locations"; 
 ----------------------------------------
+-- [Claude] one row per symbol reference (occurrence); srg_edges join occurrences. A macro expansion's references
+-- all sit at the expansion location, so a symbol referenced there more than once is one occurrence
 CREATE TABLE "sym_locations" (
-	symbol_id	INTEGER PRIMARY KEY REFERENCES symbols(id),
+	id		INTEGER PRIMARY KEY,
+	symbol_id	INTEGER NOT NULL REFERENCES symbols(id),
 	file_id		INTEGER NOT NULL REFERENCES files(id),
 	line		INTEGER NOT NULL,
-	col		INTEGER NOT NULL
+	col		INTEGER NOT NULL,
 	-- These below might be used for a DFG
 	-- block_id	INTEGER REFERENCES basic_blocks,
 	-- seq_num	INTEGER
-) WITHOUT ROWID, STRICT;
+
+	-- [Claude] also the index for pulling a file's occurrences
+	UNIQUE(file_id, line, col, symbol_id)
+) STRICT;
 
 ----------------------------------------
 DROP TABLE IF EXISTS "e_sem_rel_type";
@@ -365,9 +371,15 @@ INSERT INTO "e_sem_rel_type" (id, label) VALUES
 ----------------------------------------
 DROP TABLE IF EXISTS "srg_edges";
 ----------------------------------------
+-- [Claude] an edge joins two occurrences of one expression, kind from the operator where their paths in the
+-- expression meet; adirectional, stored once with occ_a_id < occ_b_id. Both ends are in the same file, so a
+-- file's edges are those whose occ_a_id is one of its occurrences
 CREATE TABLE "srg_edges" (
-	sym_a_id	INTEGER NOT NULL REFERENCES symbols(id),
-	sym_b_id	INTEGER NOT NULL REFERENCES symbols(id),
-	reltype_id	INTEGER NOT NULL REFERENCES e_sem_rel_type(id)
-) STRICT;
+	occ_a_id	INTEGER NOT NULL REFERENCES sym_locations(id),
+	occ_b_id	INTEGER NOT NULL REFERENCES sym_locations(id),
+	reltype_id	INTEGER NOT NULL REFERENCES e_sem_rel_type(id),
+
+	CHECK (occ_a_id < occ_b_id),
+	PRIMARY KEY (occ_a_id, occ_b_id, reltype_id)
+) WITHOUT ROWID, STRICT;
 

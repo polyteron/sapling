@@ -5,3 +5,5 @@ db/schema.h.tmp
 *.db
 *.db-wal
 *.db-shm
+*.swp
+*.tgz
